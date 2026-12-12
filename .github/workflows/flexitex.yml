@@ -1,194 +1,156 @@
 name: FlexiTeX Sync
 
+# A push to a collaborator branch is converted to the internal format on the
+# internal branch, and from there to every other collaborator branch. A push to
+# internal goes out to all collaborator branches. It all happens in one run with
+# the built-in token, so no personal access token is needed, and the bot's own
+# pushes never start new runs.
+
 on:
     push:
         branches:
             - "**"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: flexitex-sync
+    cancel-in-progress: false
+
+env:
+    FLEXITEX_PACKAGE: git+https://github.com/wtb04-uni/FlexiTeX.git
+    REPO_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
 
 jobs:
-    detect-branch:
+    to-internal:
+        if: github.ref_name != 'internal'
         runs-on: ubuntu-latest
-        outputs:
-            is_internal: ${{ steps.check.outputs.is_internal }}
-            branch_name: ${{ steps.branch.outputs.name }}
+        env:
+            SOURCE_BRANCH: ${{ github.ref_name }}
         steps:
-            - name: Get current branch name
-              id: branch
-              run: echo "name=${GITHUB_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
-
-            - name: Is this the internal branch?
-              id: check
+            - name: Clone the pushed branch and internal
               run: |
-                  if [[ "${GITHUB_REF#refs/heads/}" == "internal" ]]; then
-                    echo "is_internal=true" >> "$GITHUB_OUTPUT"
+                  git clone --depth=1 --branch="$SOURCE_BRANCH" "$REPO_URL" collab-tmp
+                  git clone --depth=1 --branch=internal "$REPO_URL" internal-tmp
+
+            - name: Set up Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: "3.12"
+
+            - name: Install FlexiTeX
+              run: pip install pyyaml "$FLEXITEX_PACKAGE"
+
+            - name: Build the config for this conversion
+              working-directory: collab-tmp
+              run: |
+                  cp ../internal-tmp/config.yml config-internal.yml
+                  python3 - <<'EOF'
+                  import yaml
+                  with open("config-internal.yml") as f:
+                      base = yaml.safe_load(f)
+                  with open("config.yml") as f:
+                      local = yaml.safe_load(f)
+                  base["input"] = {
+                      "folder": local.get("output", {}).get("folder"),
+                      "main_file": local.get("output", {}).get("main_file"),
+                  }
+                  base["output"]["folder"] = "../internal-tmp/internal"
+                  with open("config-used.yml", "w") as f:
+                      yaml.dump(base, f)
+                  EOF
+
+            - name: Run FlexiTeX
+              working-directory: collab-tmp
+              run: flexitex -c config-used.yml --debug
+
+            - name: Commit and push to internal
+              working-directory: internal-tmp
+              run: |
+                  git config user.name "FlexiTeX Bot"
+                  git config user.email "flexitex-bot@users.noreply.github.com"
+                  git add .
+                  if git diff --cached --quiet; then
+                      echo "internal is already up to date"
                   else
-                    echo "is_internal=false" >> "$GITHUB_OUTPUT"
+                      git commit -m "[FlexiTeX] $SOURCE_BRANCH -> internal"
+                      git push origin internal
                   fi
 
-    format-to-internal:
-        needs: detect-branch
-        if: needs.detect-branch.outputs.is_internal == 'false'
-        runs-on: ubuntu-latest
-        steps:
-            - name: Clone branches into separate directory
-              run: |
-                  git clone --depth=1 --branch="${{ github.ref_name }}" https://x-access-token:${{ secrets.FLEXITEX_PAT }}@github.com/wtb04/FlexiTeX-Example.git collab-tmp
-                  git clone --depth=1 --branch=internal https://x-access-token:${{ secrets.FLEXITEX_PAT }}@github.com/wtb04/FlexiTeX-Example.git internal-tmp
-                  cd internal-tmp
-                  git config user.name "FlexiTeX Bot"
-                  git config user.email "flexitex-bot@users.noreply.github.com"
-
-            - name: Get last commit message
-              id: commit
-              run: |
-                  cd collab-tmp 
-                  echo "msg=$(git log -1 --pretty=format:'%s')" >> "$GITHUB_OUTPUT"
-
-            - name: Skip if already formatted
-              if: contains(steps.commit.outputs.msg, '-> internal')
-              run: |
-                  echo "Already formatted. Skipping."
-                  exit 0
-
-            - name: Set up Python
-              uses: actions/setup-python@v4
-              with:
-                  python-version: "3.10"
-
-            - name: Install dependencies
-              run: |
-                  pip install pyyaml
-                  pip install git+https://github.com/wtb04/FlexiTeX.git
-
-            - name: Merge configs and prepare FlexiTeX
-              run: |
-
-                  cp internal-tmp/config.yml collab-tmp/config-internal.yml
-                  cd collab-tmp
-
-                  python3 -c "
-                  import yaml
-                  with open('config-internal.yml') as f:
-                      base = yaml.safe_load(f)
-                  with open('config.yml') as f:
-                      local = yaml.safe_load(f)
-                  base['input'] = {
-                      'folder': local.get('output', {}).get('folder'),
-                      'main_file': local.get('output', {}).get('main_file')
-                  }
-                  base['output']['folder'] = '../internal-tmp/internal'
-                  with open('config-used.yml', 'w') as f:
-                      yaml.dump(base, f)
-                  "
-            - name: Run FlexiTeX
-              run: |
-                  cd collab-tmp
-                  flexitex -c config-used.yml --debug
-
-            - name: Commit and push to internal branch
-              run: |
-                  cd internal-tmp
-                  git add .
-                  git commit -m "[FlexiTeX] ${{ needs.detect-branch.outputs.branch_name }} -> internal" || echo "No changes to commit"
-                  git push origin internal --force
-
-    format-from-internal:
-        needs: detect-branch
-        if: needs.detect-branch.outputs.is_internal == 'true'
+    list-branches:
+        needs: to-internal
+        if: ${{ !cancelled() && needs.to-internal.result != 'failure' }}
         runs-on: ubuntu-latest
         outputs:
-            matrix: ${{ steps.branches.outputs.matrix }}
+            branches: ${{ steps.list.outputs.branches }}
         steps:
-            - name: Checkout internal
-              uses: actions/checkout@v3
-              with:
-                  fetch-depth: 0
-
-            - name: Set up Python
-              uses: actions/setup-python@v4
-              with:
-                  python-version: "3.10"
-
-            - name: Install dependencies
+            - name: List the collaborator branches to update
+              id: list
+              env:
+                  SOURCE_BRANCH: ${{ github.ref_name }}
               run: |
-                  pip install pyyaml
-                  pip install git+https://github.com/wtb04/FlexiTeX.git
+                  branches=$(git ls-remote --heads "$REPO_URL" | sed 's|.*refs/heads/||' | grep -vx internal | grep -vxF "$SOURCE_BRANCH" || true)
+                  echo "branches=$(printf '%s\n' "$branches" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
 
-            - name: List all collaborator branches
-              id: branches
-              run: |
-                  branches=$(git ls-remote --heads origin | awk '{print $2}' | sed 's|refs/heads/||' | grep -v '^internal$')
-                  json=$(echo "$branches" | jq -R -s -c 'split("\n") | map(select(length > 0))')
-                  echo "matrix=$json" >> $GITHUB_OUTPUT
-
-    fanout:
-        needs: [detect-branch, format-from-internal]
-        if: needs.detect-branch.outputs.is_internal == 'true'
+    to-collaborators:
+        needs: list-branches
+        if: ${{ !cancelled() && needs.list-branches.result == 'success' && needs.list-branches.outputs.branches != '[]' }}
         runs-on: ubuntu-latest
         strategy:
+            fail-fast: false
             matrix:
-                branch: ${{ fromJson(needs.format-from-internal.outputs.matrix) }}
+                branch: ${{ fromJson(needs.list-branches.outputs.branches) }}
+        env:
+            TARGET_BRANCH: ${{ matrix.branch }}
         steps:
-            - name: Clone branches into separate directory
+            - name: Clone the collaborator branch and internal
               run: |
-                  git clone --depth=1 --branch="${{ matrix.branch }}" https://x-access-token:${{ secrets.FLEXITEX_PAT }}@github.com/wtb04/FlexiTeX-Example.git collab-tmp
-                  git clone --depth=1 --branch=internal https://x-access-token:${{ secrets.FLEXITEX_PAT }}@github.com/wtb04/FlexiTeX-Example.git internal-tmp
-                  cd collab-tmp
-                  git config user.name "FlexiTeX Bot"
-                  git config user.email "flexitex-bot@users.noreply.github.com"
-
-            - name: Get last commit message
-              id: commit
-              run: |
-                  cd internal-tmp 
-                  echo "msg=$(git log -1 --pretty=format:'%s')" >> "$GITHUB_OUTPUT"
-
-            - name: Skip if already formatted
-              if: contains(steps.commit.outputs.msg, '-> collab')
-              run: |
-                  echo "Already formatted. Skipping."
-                  exit 0
+                  git clone --depth=1 --branch="$TARGET_BRANCH" "$REPO_URL" collab-tmp
+                  git clone --depth=1 --branch=internal "$REPO_URL" internal-tmp
 
             - name: Set up Python
-              uses: actions/setup-python@v4
+              uses: actions/setup-python@v5
               with:
-                  python-version: "3.10"
+                  python-version: "3.12"
 
-            - name: Install dependencies
+            - name: Install FlexiTeX
+              run: pip install pyyaml "$FLEXITEX_PACKAGE"
+
+            - name: Build the config for this conversion
+              working-directory: internal-tmp
               run: |
-                  pip install pyyaml
-                  pip install git+https://github.com/wtb04/FlexiTeX.git
-
-            - name: Merge configs and prepare FlexiTeX
-              run: |
-                  cp collab-tmp/config.yml internal-tmp/config-collab.yml
-
-                  cd internal-tmp
-
-                  python3 -c "
-                  import yaml
+                  cp ../collab-tmp/config.yml config-collab.yml
+                  python3 - <<'EOF'
                   import os
-                  with open('config-collab.yml') as f:
+                  import yaml
+                  with open("config-collab.yml") as f:
                       base = yaml.safe_load(f)
-                  with open('config.yml') as f:
+                  with open("config.yml") as f:
                       local = yaml.safe_load(f)
-                  base['input'] = {
-                      'folder': local.get('output', {}).get('folder'),
-                      'main_file': local.get('output', {}).get('main_file')
+                  base["input"] = {
+                      "folder": local.get("output", {}).get("folder"),
+                      "main_file": local.get("output", {}).get("main_file"),
                   }
-                  base['output']['folder'] = os.path.join('../collab-tmp', base['output']['folder'])
-                  with open('config-used.yml', 'w') as f:
+                  base["output"]["folder"] = os.path.join("../collab-tmp", base["output"]["folder"])
+                  with open("config-used.yml", "w") as f:
                       yaml.dump(base, f)
-                  "
-                  cat config-used.yml
-            - name: Run FlexiTeX
-              run: |
-                  cd internal-tmp
-                  flexitex -c config-used.yml --debug
+                  EOF
 
-            - name: Commit and push to internal branch
+            - name: Run FlexiTeX
+              working-directory: internal-tmp
+              run: flexitex -c config-used.yml --debug
+
+            - name: Commit and push to the collaborator branch
+              working-directory: collab-tmp
               run: |
-                  cd collab-tmp
+                  git config user.name "FlexiTeX Bot"
+                  git config user.email "flexitex-bot@users.noreply.github.com"
                   git add .
-                  git commit -m "[FlexiTeX] internal -> collab" || echo "No changes to commit"
-                  git push --force
+                  if git diff --cached --quiet; then
+                      echo "$TARGET_BRANCH is already up to date"
+                  else
+                      git commit -m "[FlexiTeX] internal -> $TARGET_BRANCH"
+                      git push origin "HEAD:$TARGET_BRANCH"
+                  fi
