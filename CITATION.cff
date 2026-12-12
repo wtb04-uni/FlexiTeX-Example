@@ -5,7 +5,7 @@ title: FlexiTeX Example
 version: "1.0.0"
 date-released: 2025-06-04
 license: MIT
-repository-code: "https://github.com/wtb04/FlexiTeX-Example"
+repository-code: "https://github.com/wtb04-uni/FlexiTeX-Example"
 abstract: >
     FlexiTeX-Example demonstrates collaborative workflows for LaTeX projects using FlexiTeX, a command-line tool for restructuring large LaTeX documents.
     This example showcases how three users can collaborate through individual branches, each with personalized formatting styles.
